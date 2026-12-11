@@ -5,9 +5,11 @@
  * The DPU has two ways to feed its TFT output: a composer of four layers
  * and a "simple read" DMA channel (RDMA) that sends one buffer as it is.
  * This driver uses the RDMA alone: one plane, one CRTC, the panel behind
- * a bridge. The RDMA walks a chain of descriptors; here the chain is one
+ * a bridge. The RDMA walks a chain of descriptors; here a chain is one
  * descriptor that points at itself, so the controller sends the same
- * buffer every frame, and a page flip writes the new address into it.
+ * buffer every frame. There are two of them: a page flip fills the one that
+ * is not in use and hands it to the controller, which goes over to it when
+ * the current frame ends and shows in DC_RDMA_CHAIN_SITE which one it runs.
  *
  * Register layout and bit meanings from Ingenic's SDK driver
  * (module_drivers/drivers/video/fbdev/ingenic/fb_stage, GPL-2.0).
@@ -136,9 +138,13 @@ struct x2000_dpu {
 	void __iomem *base;
 	struct clk *clk;
 
-	struct x2000_rdma_desc *desc;
+	struct x2000_rdma_desc *desc;	/* two, see the top of the file */
 	dma_addr_t desc_phys;
+	unsigned int cur;		/* the descriptor given last */
 	bool running;
+
+	/* Sent when the controller runs desc[cur]; under drm.event_lock. */
+	struct drm_pending_vblank_event *event;
 };
 
 static inline struct x2000_dpu *pipe_to_dpu(struct drm_simple_display_pipe *pipe)
@@ -170,6 +176,39 @@ static u32 x2000_dpu_rdma_format(u32 fourcc)
 	default:
 		return FIELD_PREP(RDMA_FORMAT, RDMA_FORMAT_888);
 	}
+}
+
+static inline dma_addr_t x2000_dpu_desc_phys(struct x2000_dpu *dpu, unsigned int i)
+{
+	return dpu->desc_phys + i * sizeof(*dpu->desc);
+}
+
+static void x2000_dpu_fill_desc(struct x2000_dpu *dpu, unsigned int i,
+				struct drm_plane_state *state)
+{
+	struct x2000_rdma_desc *desc = &dpu->desc[i];
+	struct drm_framebuffer *fb = state->fb;
+
+	desc->next = x2000_dpu_desc_phys(dpu, i);
+	/* With the source offset: fbdev pans inside one framebuffer. */
+	desc->buffer = drm_fb_dma_get_gem_addr(fb, state, 0);
+	desc->stride = fb->pitches[0] / fb->format->cpp[0];
+	desc->chain_cfg = x2000_dpu_rdma_format(fb->format->format) |
+			  FIELD_PREP(RDMA_COLOR, RDMA_COLOR_RGB);
+	desc->irq_ctrl = RDMA_IRQ_SOS;
+}
+
+/*
+ * Have the controller run a descriptor: at once when it is stopped, after
+ * the current frame when it is running.
+ */
+static void x2000_dpu_start_desc(struct x2000_dpu *dpu, unsigned int i)
+{
+	/* The descriptor and the picture are in memory before this. */
+	wmb();
+	dpu_write(dpu, DC_RDMA_CHAIN_ADDR, x2000_dpu_desc_phys(dpu, i));
+	dpu_write(dpu, DC_RDMA_CHAIN_CTRL, DC_RDMA_START);
+	dpu->cur = i;
 }
 
 /*
@@ -248,7 +287,6 @@ static void x2000_dpu_enable(struct drm_simple_display_pipe *pipe,
 	struct x2000_dpu *dpu = pipe_to_dpu(pipe);
 	const struct drm_display_mode *m = &crtc_state->adjusted_mode;
 	struct drm_framebuffer *fb = plane_state->fb;
-	struct drm_gem_dma_object *gem;
 	u32 disp_com, tft_cfg, com_cfg, mode, dither;
 	int ret;
 
@@ -309,19 +347,10 @@ static void x2000_dpu_enable(struct drm_simple_display_pipe *pipe,
 	tft_cfg |= FIELD_PREP(DC_TFT_MODE, mode);
 	dpu_write(dpu, DC_TFT_CFG, tft_cfg);
 
-	gem = drm_fb_dma_get_gem_obj(fb, 0);
-	dpu->desc->next = dpu->desc_phys;
-	dpu->desc->buffer = gem->dma_addr + fb->offsets[0];
-	dpu->desc->stride = fb->pitches[0] / fb->format->cpp[0];
-	dpu->desc->chain_cfg = x2000_dpu_rdma_format(fb->format->format) |
-			       FIELD_PREP(RDMA_COLOR, RDMA_COLOR_RGB);
-	dpu->desc->irq_ctrl = RDMA_IRQ_SOS;
-	wmb();
-
 	dpu_write(dpu, DC_CLR_ST, DC_CLR_ALL);
 	dpu_write(dpu, DC_INTC, DC_TFT_UNDR);
-	dpu_write(dpu, DC_RDMA_CHAIN_ADDR, dpu->desc_phys);
-	dpu_write(dpu, DC_RDMA_CHAIN_CTRL, DC_RDMA_START);
+	x2000_dpu_fill_desc(dpu, 0, plane_state);
+	x2000_dpu_start_desc(dpu, 0);
 	dpu->running = true;
 
 	drm_crtc_vblank_on(&pipe->crtc);
@@ -330,9 +359,19 @@ static void x2000_dpu_enable(struct drm_simple_display_pipe *pipe,
 static void x2000_dpu_disable(struct drm_simple_display_pipe *pipe)
 {
 	struct x2000_dpu *dpu = pipe_to_dpu(pipe);
+	struct drm_crtc *crtc = &pipe->crtc;
 	u32 st;
 
-	drm_crtc_vblank_off(&pipe->crtc);
+	drm_crtc_vblank_off(crtc);
+
+	/* No frame comes any more that would finish a flip. */
+	spin_lock_irq(&crtc->dev->event_lock);
+	if (dpu->event) {
+		drm_crtc_send_vblank_event(crtc, dpu->event);
+		dpu->event = NULL;
+		drm_crtc_vblank_put(crtc);
+	}
+	spin_unlock_irq(&crtc->dev->event_lock);
 
 	dpu_write(dpu, DC_INTC, 0);
 	dpu_write(dpu, DC_CTRL, DC_GEN_STP_RDMA);
@@ -352,26 +391,24 @@ static void x2000_dpu_update(struct drm_simple_display_pipe *pipe,
 	struct drm_plane_state *state = pipe->plane.state;
 	struct drm_crtc *crtc = &pipe->crtc;
 	struct drm_pending_vblank_event *event;
-	struct drm_framebuffer *fb = state->fb;
+	bool flip = state->fb && dpu->running;
 
-	if (fb && dpu->running) {
-		struct drm_gem_dma_object *gem = drm_fb_dma_get_gem_obj(fb, 0);
-
-		/* Taken by the controller when it reads the descriptor for the next frame. */
-		WRITE_ONCE(dpu->desc->buffer, gem->dma_addr + fb->offsets[0]);
-		WRITE_ONCE(dpu->desc->stride, fb->pitches[0] / fb->format->cpp[0]);
-		WRITE_ONCE(dpu->desc->chain_cfg,
-			   x2000_dpu_rdma_format(fb->format->format) |
-			   FIELD_PREP(RDMA_COLOR, RDMA_COLOR_RGB));
-		wmb();
-	}
+	/*
+	 * A commit waits for the flip before it, so the controller is off the
+	 * descriptor that is filled here.
+	 */
+	if (flip)
+		x2000_dpu_fill_desc(dpu, !dpu->cur, state);
 
 	spin_lock_irq(&crtc->dev->event_lock);
+	if (flip)
+		x2000_dpu_start_desc(dpu, !dpu->cur);
+
 	event = crtc->state->event;
 	if (event) {
 		crtc->state->event = NULL;
-		if (crtc->state->active && drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, event);
+		if (flip && drm_crtc_vblank_get(crtc) == 0)
+			dpu->event = event;
 		else
 			drm_crtc_send_vblank_event(crtc, event);
 	}
@@ -404,6 +441,26 @@ static const struct drm_simple_display_pipe_funcs x2000_dpu_pipe_funcs = {
 	.disable_vblank = x2000_dpu_disable_vblank,
 };
 
+/*
+ * A frame has started. If it is one of the descriptor given last, the flip is
+ * done and the buffer before it is free. A descriptor that was given too late
+ * for this frame is taken at the next one.
+ */
+static void x2000_dpu_finish_flip(struct x2000_dpu *dpu)
+{
+	struct drm_crtc *crtc = &dpu->pipe.crtc;
+	unsigned long flags;
+
+	spin_lock_irqsave(&dpu->drm.event_lock, flags);
+	if (dpu->event && dpu_read(dpu, DC_RDMA_CHAIN_SITE) ==
+			  x2000_dpu_desc_phys(dpu, dpu->cur)) {
+		drm_crtc_send_vblank_event(crtc, dpu->event);
+		dpu->event = NULL;
+		drm_crtc_vblank_put(crtc);
+	}
+	spin_unlock_irqrestore(&dpu->drm.event_lock, flags);
+}
+
 static irqreturn_t x2000_dpu_irq(int irq, void *arg)
 {
 	struct x2000_dpu *dpu = arg;
@@ -414,8 +471,10 @@ static irqreturn_t x2000_dpu_irq(int irq, void *arg)
 
 	dpu_write(dpu, DC_CLR_ST, flag);
 
-	if (flag & DC_SRD_START)
+	if (flag & DC_SRD_START) {
 		drm_crtc_handle_vblank(&dpu->pipe.crtc);
+		x2000_dpu_finish_flip(dpu);
+	}
 
 	if (flag & DC_TFT_UNDR)
 		drm_err_ratelimited(&dpu->drm, "TFT under-run\n");
@@ -427,6 +486,26 @@ static const struct drm_mode_config_funcs x2000_dpu_mode_config_funcs = {
 	.fb_create = drm_gem_fb_create,
 	.atomic_check = drm_atomic_helper_check,
 	.atomic_commit = drm_atomic_helper_commit,
+};
+
+/*
+ * As drm_atomic_helper_commit_tail(), but it waits for the flip and not for
+ * the next frame: the old buffer is in use until the controller has left it.
+ */
+static void x2000_dpu_commit_tail(struct drm_atomic_state *state)
+{
+	struct drm_device *drm = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(drm, state);
+	drm_atomic_helper_commit_planes(drm, state, 0);
+	drm_atomic_helper_commit_modeset_enables(drm, state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_wait_for_flip_done(drm, state);
+	drm_atomic_helper_cleanup_planes(drm, state);
+}
+
+static const struct drm_mode_config_helper_funcs x2000_dpu_mode_config_helpers = {
+	.atomic_commit_tail = x2000_dpu_commit_tail,
 };
 
 DEFINE_DRM_GEM_DMA_FOPS(x2000_dpu_fops);
@@ -472,7 +551,7 @@ static int x2000_dpu_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	dpu->desc = dmam_alloc_coherent(dev, sizeof(*dpu->desc),
+	dpu->desc = dmam_alloc_coherent(dev, 2 * sizeof(*dpu->desc),
 					&dpu->desc_phys, GFP_KERNEL);
 	if (!dpu->desc)
 		return -ENOMEM;
@@ -507,6 +586,7 @@ static int x2000_dpu_probe(struct platform_device *pdev)
 	drm->mode_config.max_width = 2048;
 	drm->mode_config.max_height = 2048;
 	drm->mode_config.funcs = &x2000_dpu_mode_config_funcs;
+	drm->mode_config.helper_private = &x2000_dpu_mode_config_helpers;
 
 	ret = drm_simple_display_pipe_init(drm, &dpu->pipe, &x2000_dpu_pipe_funcs,
 					   x2000_dpu_formats,
