@@ -1352,12 +1352,14 @@ static int pan_display_atomic(struct fb_var_screeninfo *var,
 	struct drm_fb_helper *fb_helper = info->par;
 	int ret, dx, dy;
 
-	dx = var->xoffset - info->var.xoffset;
-	dy = var->yoffset - info->var.yoffset;
+	dx = var->xoffset - fb_helper->pan_x;
+	dy = var->yoffset - fb_helper->pan_y;
 	pan_set(fb_helper, dx, dy);
 
 	ret = drm_client_modeset_commit_locked(&fb_helper->client);
 	if (!ret) {
+		fb_helper->pan_x = var->xoffset;
+		fb_helper->pan_y = var->yoffset;
 		info->var.xoffset = var->xoffset;
 		info->var.yoffset = var->yoffset;
 	} else
@@ -1939,6 +1941,8 @@ int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 	drm_dbg_kms(fb_helper->dev, "\n");
 
 	drm_client_modeset_probe(&fb_helper->client, fb_helper->fb->width, fb_helper->fb->height);
+	fb_helper->pan_x = 0;
+	fb_helper->pan_y = 0;
 	drm_setup_crtcs_fb(fb_helper);
 	mutex_unlock(&fb_helper->lock);
 

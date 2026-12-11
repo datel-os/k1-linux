@@ -205,6 +205,17 @@ struct drm_fb_helper {
 	 */
 	int preferred_bpp;
 
+	/**
+	 * @pan_x, @pan_y:
+	 *
+	 * The fbdev pan offset that the client's modesets include. The fbdev
+	 * core changes &fb_info.var before it asks for the pan, so that one
+	 * does not say where the modesets are.
+	 *
+	 * Protected by @lock.
+	 */
+	u32 pan_x, pan_y;
+
 #ifdef CONFIG_FB_DEFERRED_IO
 	/**
 	 * @fbdefio:
