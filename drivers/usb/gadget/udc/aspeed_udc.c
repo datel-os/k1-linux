@@ -452,7 +452,7 @@ static struct usb_request *ast_udc_ep_alloc_request(struct usb_ep *_ep,
 	struct ast_udc_ep *ep = to_ast_ep(_ep);
 	struct ast_udc_request *req;
 
-	req = kzalloc(sizeof(struct ast_udc_request), gfp_flags);
+	req = kzalloc_obj(struct ast_udc_request, gfp_flags);
 	if (!req) {
 		EP_DBG(ep, "request allocation failed\n");
 		return NULL;
@@ -1568,10 +1568,8 @@ static int ast_udc_probe(struct platform_device *pdev)
 
 	rc = devm_request_irq(&pdev->dev, udc->irq, ast_udc_isr, 0,
 			      KBUILD_MODNAME, udc);
-	if (rc) {
-		dev_err(&pdev->dev, "Failed to request interrupt\n");
+	if (rc)
 		goto err_cleanup;
-	}
 
 	rc = usb_add_gadget_udc(&pdev->dev, &udc->gadget);
 	if (rc) {

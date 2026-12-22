@@ -283,11 +283,11 @@ ieee802154_subif_frame(struct ieee802154_sub_if_data *sdata,
 		if (!mac802154_is_scanning(sdata->local))
 			goto fail;
 
-		mac_pkt = kzalloc(sizeof(*mac_pkt), GFP_ATOMIC);
+		mac_pkt = kzalloc_obj(*mac_pkt, GFP_ATOMIC);
 		if (!mac_pkt)
 			goto fail;
 
-		mac_pkt->skb = skb_get(skb);
+		mac_pkt->skb = skb;
 		mac_pkt->sdata = sdata;
 		mac_pkt->page = sdata->local->scan_page;
 		mac_pkt->channel = sdata->local->scan_channel;
@@ -300,11 +300,11 @@ ieee802154_subif_frame(struct ieee802154_sub_if_data *sdata,
 
 	case IEEE802154_FC_TYPE_MAC_CMD:
 		dev_dbg(&sdata->dev->dev, "MAC COMMAND received\n");
-		mac_pkt = kzalloc(sizeof(*mac_pkt), GFP_ATOMIC);
+		mac_pkt = kzalloc_obj(*mac_pkt, GFP_ATOMIC);
 		if (!mac_pkt)
 			goto fail;
 
-		mac_pkt->skb = skb_get(skb);
+		mac_pkt->skb = skb;
 		mac_pkt->sdata = sdata;
 		netdev_hold(sdata->dev, &mac_pkt->dev_tracker, GFP_ATOMIC);
 		spin_lock(&sdata->local->rx_lock);
