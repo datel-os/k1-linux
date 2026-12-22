@@ -910,7 +910,15 @@ static u32 iptfs_reassem_cont(struct xfrm_iptfs_data *xtfs, u64 seq,
 	    iptfs_skb_can_add_frags(newskb, fragwalk, data, copylen)) {
 		iptfs_skb_add_frags(newskb, fragwalk, data, copylen);
 	} else {
-		if (skb_linearize(newskb)) {
+		/* A newskb started by iptfs_pskb_add_frags() has little
+		 * tailroom after linearizing. Make room for the rest of
+		 * the inner packet before copying.
+		 */
+		if (skb_linearize(newskb) ||
+		    (skb_tailroom(newskb) < ipremain &&
+		     pskb_expand_head(newskb, 0,
+				      ipremain - skb_tailroom(newskb),
+				      GFP_ATOMIC | __GFP_NOWARN))) {
 			XFRM_INC_STATS(xs_net(xtfs->x),
 				       LINUX_MIB_XFRMINBUFFERERROR);
 			goto abandon;
@@ -1915,6 +1923,13 @@ nospace:
 			continue;
 		}
 
+		/* The queued skb outlives our RCU section, so pin its dst. */
+		if (!skb_dst_force(skb)) {
+			XFRM_INC_STATS(net, LINUX_MIB_XFRMOUTERROR);
+			kfree_skb(skb);
+			continue;
+		}
+
 		/* Enqueue to send in tunnel */
 		ok = iptfs_enqueue(xtfs, skb);
 		if (!ok)
@@ -2551,8 +2566,8 @@ static int iptfs_user_init(struct net *net, struct xfrm_state *x,
 			nla_get_u16(attrs[XFRMA_IPTFS_REORDER_WINDOW]);
 	/* saved array is for saving 1..N seq nums from wantseq */
 	if (xc->reorder_win_size) {
-		xtfs->w_saved = kcalloc(xc->reorder_win_size,
-					sizeof(*xtfs->w_saved), GFP_KERNEL);
+		xtfs->w_saved = kzalloc_objs(*xtfs->w_saved,
+					     xc->reorder_win_size);
 		if (!xtfs->w_saved) {
 			NL_SET_ERR_MSG(extack, "Cannot alloc reorder window");
 			return -ENOMEM;
@@ -2681,8 +2696,7 @@ static int iptfs_clone_state(struct xfrm_state *x, struct xfrm_state *orig)
 		return -ENOMEM;
 
 	if (xtfs->cfg.reorder_win_size) {
-		w_saved = kcalloc(xtfs->cfg.reorder_win_size,
-				  sizeof(*w_saved), GFP_KERNEL);
+		w_saved = kzalloc_objs(*w_saved, xtfs->cfg.reorder_win_size);
 		if (!w_saved) {
 			kfree_sensitive(xtfs);
 			return -ENOMEM;
@@ -2721,7 +2735,7 @@ static int iptfs_init_state(struct xfrm_state *x)
 		/* We have arrived here from xfrm_state_clone() */
 		xtfs = x->mode_data;
 	} else {
-		xtfs = kzalloc(sizeof(*xtfs), GFP_KERNEL);
+		xtfs = kzalloc_obj(*xtfs);
 		if (!xtfs)
 			return -ENOMEM;
 	}
