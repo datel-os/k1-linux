@@ -40,36 +40,6 @@
 
 #define TTY_BUFFER_PAGE	(((PAGE_SIZE - sizeof(struct tty_buffer)) / 2) & ~TTYB_ALIGN_MASK)
 
-/*
- * On the Creality K1 (MACH_X2000) the flip buffer work runs on a queue of
- * its own, unbound and at high priority (nice -20), not on system_dfl_wq
- * (nice 0): what a serial port or a pty has received reaches its reader ahead
- * of other load. The printer's microcontrollers are on serial ports, and
- * Klipper counts on hearing from them in time. From NebulaOS.
- *
- * WQ_SYSFS shows the queue's nice value and CPU mask under
- * /sys/devices/virtual/workqueue/tty_flip. Until the queue exists, and
- * anywhere else, the system's queue is used. A port whose driver has given it
- * a queue (buf->flip_wq) keeps that one.
- */
-static struct workqueue_struct *tty_flip_wq __read_mostly;
-
-static inline struct workqueue_struct *tty_flip_queue(void)
-{
-	return READ_ONCE(tty_flip_wq) ?: system_dfl_wq;
-}
-
-static int __init tty_flip_wq_init(void)
-{
-	if (!IS_ENABLED(CONFIG_MACH_X2000))
-		return 0;
-
-	tty_flip_wq = alloc_workqueue("tty_flip",
-				      WQ_UNBOUND | WQ_HIGHPRI | WQ_SYSFS, 0);
-	return tty_flip_wq ? 0 : -ENOMEM;
-}
-postcore_initcall(tty_flip_wq_init);	/* after wq_sysfs_init(), a core_initcall */
-
 /**
  * tty_buffer_lock_exclusive	-	gain exclusive access to buffer
  * @port: tty port owning the flip buffer
@@ -93,7 +63,7 @@ static bool tty_buffer_queue_work(struct tty_bufhead *buf)
 {
 	struct workqueue_struct *flip_wq = READ_ONCE(buf->flip_wq);
 
-	return queue_work(flip_wq ?: tty_flip_queue(), &buf->work);
+	return queue_work(flip_wq ?: system_dfl_wq, &buf->work);
 }
 
 /**
