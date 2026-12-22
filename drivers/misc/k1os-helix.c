@@ -333,7 +333,7 @@ static long k1os_helix_run(struct k1os_helix_client *c,
 		goto unlock;
 	}
 	h->last_job = jiffies;
-	mod_delayed_work(system_wq, &h->idle, msecs_to_jiffies(IDLE_MS));
+	mod_delayed_work(system_percpu_wq, &h->idle, msecs_to_jiffies(IDLE_MS));
 
 	k1os_helix_sync(c, run.from_codec, DMA_FROM_DEVICE, false);
 unlock:

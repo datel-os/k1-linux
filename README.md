@@ -1,6 +1,6 @@
 # Linux for the Creality K1
 
-The kernel of [Datel OS](https://github.com/datel-os/datel-os) for the Creality K1 3D printer, whose mainboard carries an Ingenic X2000: two XBurst2 MIPS32 cores and 256 MB of RAM. It is kernel.org's stable Linux 6.18 plus the support the board needs, added through pull requests.
+The kernel of [Datel OS](https://github.com/datel-os/datel-os) for the Creality K1 3D printer, whose mainboard carries an Ingenic X2000: two XBurst2 MIPS32 cores and 256 MB of RAM. It is kernel.org's stable Linux 7.3 plus the support the board needs, added through pull requests.
 
 **State:** phase B is complete but for the board's own files, the last row of the table below. On 15 November 2026 a kernel built from this tree as it was before the CPU's clock was raised (`k1_defconfig`, the board's device tree built in) booted a K1 and passed the checks of its last parts: both CPU cores at 816 MHz, Klipper with its three microcontrollers, Wi-Fi, the eMMC, the camera at 30 frames a second, the Helix codec's tests, a restart, a reset by the watchdog with the kernel log kept in pstore, and a start after a power cycle. The same day the tree as it is now, with the CPU at 912 MHz, booted the K1 with both cores at that rate, Klipper, Wi-Fi, the eMMC and the camera, and did 25 minutes of floating-point work on a hot printer without a wrong result (1,617,896 rounds). One check is older: the last print, of 78 minutes, ran on the tree as of pull request 21. What is known to go wrong is listed under [Known problems](#known-problems).
 
@@ -47,9 +47,9 @@ Nothing is left under the SDK's paths: its platform directory `arch/mips/xburst2
 `vanilla` does not carry upstream's history. Each of its commits is made from a depth 1 fetch of the release tag with `git commit-tree <tag>^{tree}`, the previous release as its parent. To check one against kernel.org:
 
 ```bash
-git fetch --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git tag v6.18.63
-git rev-parse 'v6.18.63^{tree}' 'origin/vanilla^{tree}'   # the same hash twice
-git tag -d v6.18.63
+git fetch --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git tag v7.3.10
+git rev-parse 'v7.3.10^{tree}' 'origin/vanilla^{tree}'   # the same hash twice
+git tag -d v7.3.10
 ```
 
 A new stable release is a new commit on `vanilla` and a pull request from `vanilla` into `main`.
@@ -78,7 +78,7 @@ The image for the printer is `build/arch/mips/boot/uzImage.bin`: the self-extrac
 
 A kernel meant for a printer needs four things more:
 
-- `LOCALVERSION=` on both `make` lines. Built from a git checkout the release is otherwise `6.18.63+`, and the modules' directory has to carry the same name.
+- `LOCALVERSION=` on both `make` lines. Built from a git checkout the release is otherwise `7.3.10+`, and the modules' directory has to carry the same name.
 - The modules, `make … INSTALL_MOD_PATH=<root> modules_install`. The Wi-Fi driver `brcmfmac` is one: it reads its firmware from the root file system, which a built-in driver would ask for before that is mounted.
 - The wireless regulatory database as built-in firmware, `CONFIG_EXTRA_FIRMWARE="regulatory.db regulatory.db.p7s"` with `CONFIG_EXTRA_FIRMWARE_DIR` set to where the files are. `cfg80211` is built in and loads it before the root file system is there. The files are not part of this tree, so `k1_defconfig` does not name them.
 - `options brcmfmac roamoff=1` in the root file system's `/etc/modprobe.d`. It switches the firmware's roaming engine off. That engine scans other channels in the background to judge other access points; NebulaOS found the scans to be one cause of failed transmissions while a camera stream runs, and a printer does not move between access points. Connecting and scanning for networks do not depend on it. The driver is mainline's and its default is roaming on, so without this line nothing fails, but the printer's Wi-Fi is not what the checks named above ran with.

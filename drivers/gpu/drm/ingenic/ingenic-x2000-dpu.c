@@ -39,6 +39,7 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_of.h>
 #include <drm/drm_panel.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_vblank.h>
@@ -492,7 +493,7 @@ static const struct drm_mode_config_funcs x2000_dpu_mode_config_funcs = {
  * As drm_atomic_helper_commit_tail(), but it waits for the flip and not for
  * the next frame: the old buffer is in use until the controller has left it.
  */
-static void x2000_dpu_commit_tail(struct drm_atomic_state *state)
+static void x2000_dpu_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *drm = state->dev;
 

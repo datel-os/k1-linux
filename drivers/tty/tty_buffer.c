@@ -42,20 +42,21 @@
 
 /*
  * On the Creality K1 (MACH_X2000) the flip buffer work runs on a queue of
- * its own, unbound and at high priority (nice -20), not on system_unbound_wq
+ * its own, unbound and at high priority (nice -20), not on system_dfl_wq
  * (nice 0): what a serial port or a pty has received reaches its reader ahead
  * of other load. The printer's microcontrollers are on serial ports, and
  * Klipper counts on hearing from them in time. From NebulaOS.
  *
  * WQ_SYSFS shows the queue's nice value and CPU mask under
  * /sys/devices/virtual/workqueue/tty_flip. Until the queue exists, and
- * anywhere else, the system's queue is used.
+ * anywhere else, the system's queue is used. A port whose driver has given it
+ * a queue (buf->flip_wq) keeps that one.
  */
 static struct workqueue_struct *tty_flip_wq __read_mostly;
 
 static inline struct workqueue_struct *tty_flip_queue(void)
 {
-	return READ_ONCE(tty_flip_wq) ?: system_unbound_wq;
+	return READ_ONCE(tty_flip_wq) ?: system_dfl_wq;
 }
 
 static int __init tty_flip_wq_init(void)
@@ -88,6 +89,13 @@ void tty_buffer_lock_exclusive(struct tty_port *port)
 }
 EXPORT_SYMBOL_GPL(tty_buffer_lock_exclusive);
 
+static bool tty_buffer_queue_work(struct tty_bufhead *buf)
+{
+	struct workqueue_struct *flip_wq = READ_ONCE(buf->flip_wq);
+
+	return queue_work(flip_wq ?: tty_flip_queue(), &buf->work);
+}
+
 /**
  * tty_buffer_unlock_exclusive	-	release exclusive access
  * @port: tty port owning the flip buffer
@@ -105,7 +113,7 @@ void tty_buffer_unlock_exclusive(struct tty_port *port)
 	mutex_unlock(&buf->lock);
 
 	if (restart)
-		queue_work(tty_flip_queue(), &buf->work);
+		tty_buffer_queue_work(buf);
 }
 EXPORT_SYMBOL_GPL(tty_buffer_unlock_exclusive);
 
@@ -206,7 +214,7 @@ static struct tty_buffer *tty_buffer_alloc(struct tty_port *port, size_t size)
 	 */
 	if (atomic_read(&port->buf.mem_used) > port->buf.mem_limit)
 		return NULL;
-	p = kmalloc(struct_size(p, data, 2 * size), GFP_ATOMIC | __GFP_NOWARN);
+	p = kmalloc_flex(*p, data, 2 * size, GFP_ATOMIC | __GFP_NOWARN);
 	if (p == NULL)
 		return NULL;
 
@@ -559,7 +567,7 @@ void tty_flip_buffer_push(struct tty_port *port)
 	struct tty_bufhead *buf = &port->buf;
 
 	tty_flip_buffer_commit(buf->tail);
-	queue_work(tty_flip_queue(), &buf->work);
+	tty_buffer_queue_work(buf);
 }
 EXPORT_SYMBOL(tty_flip_buffer_push);
 
@@ -589,7 +597,7 @@ int tty_insert_flip_string_and_push_buffer(struct tty_port *port,
 		tty_flip_buffer_commit(buf->tail);
 	spin_unlock_irqrestore(&port->lock, flags);
 
-	queue_work(tty_flip_queue(), &buf->work);
+	tty_buffer_queue_work(buf);
 
 	return size;
 }
@@ -642,7 +650,7 @@ void tty_buffer_set_lock_subclass(struct tty_port *port)
 
 bool tty_buffer_restart_work(struct tty_port *port)
 {
-	return queue_work(tty_flip_queue(), &port->buf.work);
+	return tty_buffer_queue_work(&port->buf);
 }
 
 bool tty_buffer_cancel_work(struct tty_port *port)
