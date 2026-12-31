@@ -1434,8 +1434,10 @@ static int st7701_spi_probe(struct spi_device *spi)
 		return err;
 
 	st7701 = dev_get_drvdata(&spi->dev);
-	/* The K1, K1C and K1 SE share one DTB; the boot loader says which
-	 * panel is fitted with lcm_id= in the kernel command line. */
+	/*
+	 * The K1, K1C and K1 SE share one DTB; the boot loader says which
+	 * panel is fitted with lcm_id= in the kernel command line.
+	 */
 	st7701->desc = k1_panel_desc_override(st7701->desc);
 	st7701->write_command = st7701_dbi_write;
 
