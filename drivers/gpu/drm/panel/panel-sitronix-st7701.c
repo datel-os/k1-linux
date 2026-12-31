@@ -14,8 +14,10 @@
 #include <linux/media-bus-format.h>
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
+#include <linux/init.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/string.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 
@@ -139,6 +141,12 @@ struct st7701_panel_desc {
 
 	/* Bus format on the parallel RGB side, 0 if the panel does not say. */
 	u32		bus_format;
+
+	/*
+	 * K1 SE (lcm_id 1): GC9503CV panel. It needs the vendor's power-on
+	 * reset timing, init list and display mode; see k1_gc9503_desc.
+	 */
+	bool		k1_gc9503;
 };
 
 struct st7701 {
@@ -565,6 +573,26 @@ static int st7701_prepare(struct drm_panel *panel)
 				    st7701->supplies);
 	if (ret < 0)
 		return ret;
+
+	if (st7701->desc->k1_gc9503) {
+		/*
+		 * K1 SE GC9503CV, as the vendor's gc9503cv_power_on(): panel
+		 * supply on, 30 ms, then reset high/low/high, 150 ms each,
+		 * followed by the vendor init list (which ends with display
+		 * on). ST7701's Command2 disable does not apply here.
+		 */
+		msleep(30);
+		gpiod_set_value(st7701->reset, 1);
+		msleep(150);
+		gpiod_set_value(st7701->reset, 0);
+		msleep(150);
+		gpiod_set_value(st7701->reset, 1);
+		msleep(150);
+		if (st7701->desc->init_sequence)
+			st7701->desc->init_sequence(st7701);
+		return 0;
+	}
+
 	msleep(20);
 
 	gpiod_set_value(st7701->reset, 1);
@@ -589,6 +617,10 @@ static int st7701_enable(struct drm_panel *panel)
 {
 	struct st7701 *st7701 = panel_to_st7701(panel);
 
+	/* GC9503CV's init list already ends with display on (0x29). */
+	if (st7701->desc->k1_gc9503)
+		return 0;
+
 	ST7701_WRITE(st7701, MIPI_DCS_SET_DISPLAY_ON, 0x00);
 
 	return 0;
@@ -598,6 +630,11 @@ static int st7701_disable(struct drm_panel *panel)
 {
 	struct st7701 *st7701 = panel_to_st7701(panel);
 
+	if (st7701->desc->k1_gc9503) {
+		ST7701_WRITE(st7701, MIPI_DCS_SET_DISPLAY_OFF);
+		return 0;
+	}
+
 	ST7701_WRITE(st7701, MIPI_DCS_SET_DISPLAY_OFF, 0x00);
 
 	return 0;
@@ -606,6 +643,16 @@ static int st7701_disable(struct drm_panel *panel)
 static int st7701_unprepare(struct drm_panel *panel)
 {
 	struct st7701 *st7701 = panel_to_st7701(panel);
+
+	if (st7701->desc->k1_gc9503) {
+		ST7701_WRITE(st7701, MIPI_DCS_ENTER_SLEEP_MODE);
+		msleep(st7701->sleep_delay);
+		gpiod_set_value(st7701->reset, 0);
+		msleep(st7701->sleep_delay);
+		regulator_bulk_disable(ARRAY_SIZE(st7701->supplies),
+				       st7701->supplies);
+		return 0;
+	}
 
 	ST7701_WRITE(st7701, MIPI_DCS_ENTER_SLEEP_MODE, 0x00);
 
@@ -1373,6 +1420,9 @@ static int st7701_dsi_probe(struct mipi_dsi_device *dsi)
 	return 0;
 }
 
+static const struct st7701_panel_desc *k1_panel_desc_override(
+	const struct st7701_panel_desc *desc);
+
 static int st7701_spi_probe(struct spi_device *spi)
 {
 	struct st7701 *st7701;
@@ -1384,6 +1434,11 @@ static int st7701_spi_probe(struct spi_device *spi)
 		return err;
 
 	st7701 = dev_get_drvdata(&spi->dev);
+	/*
+	 * The K1, K1C and K1 SE share one DTB; the boot loader says which
+	 * panel is fitted with lcm_id= in the kernel command line.
+	 */
+	st7701->desc = k1_panel_desc_override(st7701->desc);
 	st7701->write_command = st7701_dbi_write;
 
 	dc = devm_gpiod_get_optional(&spi->dev, "dc", GPIOD_OUT_LOW);
@@ -1501,6 +1556,132 @@ static const struct st7701_panel_desc k1_tjc_desc = {
 	.init_sequence = k1_tjc_init_sequence,
 	.bus_format = MEDIA_BUS_FMT_RGB565_1X16,
 };
+
+/*
+ * The panel of the Creality K1 SE, whose board reports lcm_id 1: a
+ * GC9503CV (vendor module lcd_gc9503cv_ue_480_800), 480x800, also set up
+ * over the same 3-wire 9-bit SPI. The init list below is that module's
+ * list, with the two panel-ID reads (0xDB, 0xDC) omitted. The timing and
+ * flags come from the module's lcdc_data: 50 Hz, 20-unit porches on all
+ * six values, active-low hsync and active-high vsync, RGB565 16-bit bus.
+ */
+static void k1_gc9503_init_sequence(struct st7701 *st7701)
+{
+	static const u8 d_data[] = {
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x04, 0x00, 0x15,
+		0x00, 0x22, 0x00, 0x3C, 0x00, 0x50, 0x00, 0x70,
+		0x00, 0x88, 0x00, 0xDA, 0x01, 0x22, 0x01, 0x90,
+		0x01, 0xE5, 0x01, 0xE7, 0x02, 0x37, 0x02, 0x87,
+		0x02, 0xBB, 0x03, 0x08, 0x03, 0x3D, 0x03, 0x80,
+		0x03, 0xC5, 0x03, 0xD0, 0x03, 0xE0, 0x03, 0xEA,
+		0x03, 0xFA, 0x03, 0xFF,
+	};
+	static const u8 d_cmds[] = { 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6 };
+	int i;
+
+	msleep(5);
+	ST7701_WRITE(st7701, 0xB2, 0x00);
+	/* The stock driver reads panel ID bytes at 0xDB and 0xDC here. */
+	msleep(5);
+
+	ST7701_WRITE(st7701, 0x3A, 0x60);
+	ST7701_WRITE(st7701, 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x00);
+	ST7701_WRITE(st7701, 0xF6, 0x5A, 0x87);
+	ST7701_WRITE(st7701, 0xC9, 0x10);
+	ST7701_WRITE(st7701, 0xCD, 0x25);
+	ST7701_WRITE(st7701, 0xF8, 0x8A);
+	ST7701_WRITE(st7701, 0xAC, 0x45);
+	ST7701_WRITE(st7701, 0xA0, 0xDD);
+	ST7701_WRITE(st7701, 0xA7, 0x47);
+	ST7701_WRITE(st7701, 0x86, 0x99, 0xA3, 0xA3, 0x51);
+	ST7701_WRITE(st7701, 0xF8, 0x8A);
+	ST7701_WRITE(st7701, 0x87, 0x04, 0x03, 0x66);
+	ST7701_WRITE(st7701, 0xFA, 0x08, 0x08, 0x00, 0x04);
+	ST7701_WRITE(st7701, 0xA3, 0x6E);
+	ST7701_WRITE(st7701, 0xFD, 0x28, 0x3C, 0x00);
+	ST7701_WRITE(st7701, 0x9A, 0x7D);
+	ST7701_WRITE(st7701, 0x9B, 0x52);
+	ST7701_WRITE(st7701, 0x82, 0x30, 0x30);
+	ST7701_WRITE(st7701, 0xB0, 0x00, 0x0E, 0x0E, 0x14, 0x04);
+	ST7701_WRITE(st7701, 0xB1, 0x10);
+	ST7701_WRITE(st7701, 0x7A, 0x0F, 0x13);
+	ST7701_WRITE(st7701, 0x7B, 0x0F, 0x13);
+	ST7701_WRITE(st7701, 0x69, 0x14, 0x22, 0x14, 0x22, 0x44, 0x22, 0x08);
+	ST7701_WRITE(st7701, 0x6D, 0x1E, 0x00, 0x09, 0x0F, 0x01, 0x1F, 0x1E,
+		     0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E,
+		     0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1E, 0x1F,
+		     0x08, 0x10, 0x0A, 0x00, 0x1E);
+	ST7701_WRITE(st7701, 0x60, 0x18, 0x08, 0x68, 0x68, 0x18, 0x08, 0x68,
+		     0x68);
+	ST7701_WRITE(st7701, 0x63, 0x18, 0x07, 0x68, 0x68, 0x18, 0x07, 0x68,
+		     0x68);
+	ST7701_WRITE(st7701, 0x64, 0x18, 0x07, 0x03, 0x21, 0x03, 0x03, 0x18,
+		     0x06, 0x03, 0x22, 0x03, 0x03, 0x68, 0x68, 0x68, 0x68);
+	ST7701_WRITE(st7701, 0x67, 0x18, 0x05, 0x03, 0x23, 0x03, 0x03, 0x18,
+		     0x04, 0x03, 0x24, 0x03, 0x03, 0x68, 0x68, 0x68, 0x68);
+	ST7701_WRITE(st7701, 0x6B, 0x03);
+	ST7701_WRITE(st7701, 0xF0, 0x55, 0xAA, 0x52, 0x08, 0x00);
+	for (i = 0; i < ARRAY_SIZE(d_cmds); i++)
+		st7701->write_command(st7701, d_cmds[i], d_data,
+				      sizeof(d_data));
+	ST7701_WRITE(st7701, MIPI_DCS_EXIT_SLEEP_MODE);
+	msleep(120);
+	ST7701_WRITE(st7701, MIPI_DCS_SET_DISPLAY_ON);
+	msleep(20);
+}
+
+static const struct drm_display_mode k1_gc9503_mode = {
+	.clock		= 23220,
+
+	.hdisplay	= 480,
+	.hsync_start	= 480 + 20,
+	.hsync_end	= 480 + 20 + 20,
+	.htotal		= 480 + 20 + 20 + 20,
+
+	.vdisplay	= 800,
+	.vsync_start	= 800 + 20,
+	.vsync_end	= 800 + 20 + 20,
+	.vtotal		= 800 + 20 + 20 + 20,
+
+	.width_mm	= 56,
+	.height_mm	= 93,
+
+	.flags		= DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_PVSYNC,
+
+	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+};
+
+static const struct st7701_panel_desc k1_gc9503_desc = {
+	.mode = &k1_gc9503_mode,
+	.init_sequence = k1_gc9503_init_sequence,
+	.bus_format = MEDIA_BUS_FMT_RGB565_1X16,
+	.k1_gc9503 = true,
+};
+
+static bool k1_cmdline_lcm_id(const char *wanted)
+{
+	const char *p = saved_command_line;
+	size_t len = strlen(wanted);
+
+	if (!p)
+		return false;
+	while ((p = strstr(p, "lcm_id=")) != NULL) {
+		p += strlen("lcm_id=");
+		if (!strncmp(p, wanted, len) &&
+		    (p[len] == '\0' || p[len] == ' ' || p[len] == '\n' ||
+		     p[len] == '\t'))
+			return true;
+	}
+	return false;
+}
+
+static const struct st7701_panel_desc *k1_panel_desc_override(
+	const struct st7701_panel_desc *desc)
+{
+	if (desc == &k1_tjc_desc && k1_cmdline_lcm_id("1"))
+		return &k1_gc9503_desc;
+	return desc;
+}
 
 static const struct of_device_id st7701_dsi_of_match[] = {
 	{ .compatible = "anbernic,rg-arc-panel", .data = &rg_arc_desc },
