@@ -15,9 +15,9 @@
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
 #include <linux/init.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/string.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 
@@ -1334,6 +1334,9 @@ static void st7701_cleanup(void *data)
 	drm_panel_unprepare(&st7701->panel);
 }
 
+static const struct st7701_panel_desc *
+k1_choose_panel(struct device *dev, const struct st7701_panel_desc *desc);
+
 static int st7701_probe(struct device *dev, int connector_type)
 {
 	const struct st7701_panel_desc *desc;
@@ -1348,6 +1351,10 @@ static int st7701_probe(struct device *dev, int connector_type)
 	desc = of_device_get_match_data(dev);
 	if (!desc)
 		return -ENODEV;
+
+	/* Before drm_panel_add(): from then on others may use the panel. */
+	desc = k1_choose_panel(dev, desc);
+	st7701->desc = desc;
 
 	st7701->supplies[0].supply = "VCC";
 	st7701->supplies[1].supply = "IOVCC";
@@ -1387,7 +1394,6 @@ static int st7701_probe(struct device *dev, int connector_type)
 	drm_panel_add(&st7701->panel);
 
 	dev_set_drvdata(dev, st7701);
-	st7701->desc = desc;
 
 	return devm_add_action_or_reset(dev, st7701_cleanup, st7701);
 }
@@ -1420,9 +1426,6 @@ static int st7701_dsi_probe(struct mipi_dsi_device *dsi)
 	return 0;
 }
 
-static const struct st7701_panel_desc *k1_panel_desc_override(
-	const struct st7701_panel_desc *desc);
-
 static int st7701_spi_probe(struct spi_device *spi)
 {
 	struct st7701 *st7701;
@@ -1434,11 +1437,6 @@ static int st7701_spi_probe(struct spi_device *spi)
 		return err;
 
 	st7701 = dev_get_drvdata(&spi->dev);
-	/*
-	 * The K1, K1C and K1 SE share one DTB; the boot loader says which
-	 * panel is fitted with lcm_id= in the kernel command line.
-	 */
-	st7701->desc = k1_panel_desc_override(st7701->desc);
 	st7701->write_command = st7701_dbi_write;
 
 	dc = devm_gpiod_get_optional(&spi->dev, "dc", GPIOD_OUT_LOW);
@@ -1658,29 +1656,48 @@ static const struct st7701_panel_desc k1_gc9503_desc = {
 	.k1_gc9503 = true,
 };
 
-static bool k1_cmdline_lcm_id(const char *wanted)
-{
-	const char *p = saved_command_line;
-	size_t len = strlen(wanted);
+/*
+ * The K1, K1C and K1 SE share one device tree; the boot loader says which
+ * panel is fitted with lcm_id= on the kernel command line. Built as a module
+ * the driver takes the same number as its parameter.
+ */
+#define K1_LCM_ID_GC9503	1
+#define K1_LCM_ID_TJC		3
 
-	if (!p)
-		return false;
-	while ((p = strstr(p, "lcm_id=")) != NULL) {
-		p += strlen("lcm_id=");
-		if (!strncmp(p, wanted, len) &&
-		    (p[len] == '\0' || p[len] == ' ' || p[len] == '\n' ||
-		     p[len] == '\t'))
-			return true;
-	}
-	return false;
+static int k1_lcm_id = -1;
+
+#ifdef MODULE
+module_param_named(lcm_id, k1_lcm_id, int, 0444);
+MODULE_PARM_DESC(lcm_id, "Creality K1: number of the fitted panel (1 = GC9503CV, 3 = ST7701S TJC)");
+#else
+static int __init k1_lcm_id_setup(char *str)
+{
+	if (kstrtoint(str, 10, &k1_lcm_id))
+		pr_warn("st7701: lcm_id=%s is not a number\n", str);
+
+	return 1;
 }
+__setup("lcm_id=", k1_lcm_id_setup);
+#endif
 
-static const struct st7701_panel_desc *k1_panel_desc_override(
-	const struct st7701_panel_desc *desc)
+static const struct st7701_panel_desc *
+k1_choose_panel(struct device *dev, const struct st7701_panel_desc *desc)
 {
-	if (desc == &k1_tjc_desc && k1_cmdline_lcm_id("1"))
+	if (desc != &k1_tjc_desc)
+		return desc;
+
+	switch (k1_lcm_id) {
+	case K1_LCM_ID_GC9503:
+		dev_info(dev, "lcm_id %d: GC9503CV panel\n", k1_lcm_id);
 		return &k1_gc9503_desc;
-	return desc;
+	case K1_LCM_ID_TJC:
+		dev_info(dev, "lcm_id %d: ST7701S TJC panel\n", k1_lcm_id);
+		return desc;
+	default:
+		dev_warn(dev, "lcm_id %d: no such panel known, trying ST7701S TJC\n",
+			 k1_lcm_id);
+		return desc;
+	}
 }
 
 static const struct of_device_id st7701_dsi_of_match[] = {
