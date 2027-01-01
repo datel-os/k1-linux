@@ -196,9 +196,11 @@
 		num-chipselects = <1>;
 
 		/*
-		 * The panel the board reports with lcm_id=3. The stock
-		 * firmware has one driver per panel vendor and picks one by
-		 * that number; this tree knows only this one.
+		 * The panel the board reports with lcm_id=3, in the K1 and
+		 * the K1C. The stock firmware has one driver per panel vendor
+		 * and picks one by that number. Here one driver knows two:
+		 * with lcm_id=1 it takes this node for the K1 SE's GC9503CV,
+		 * which is wired the same way.
 		 */
 		panel@0 {
 			compatible = "creality,k1-panel-tjc", "sitronix,st7701";
