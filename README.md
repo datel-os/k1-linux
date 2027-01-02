@@ -76,7 +76,7 @@ A kernel meant for a printer needs four things more, which [Datel OS's build](ht
 The tree has 13 pairs of files whose names differ only by case (`xt_DSCP.c` and `xt_dscp.c` in netfilter, for example), and the default macOS file system cannot hold both of a pair. A sparse checkout that leaves those 26 files out keeps `git status` clean:
 
 ```bash
-git clone --no-checkout https://github.com/datel-os/k1-linux.git && cd k1-linux
+git clone --no-checkout https://github.com/datel-os/datel-linux.git && cd datel-linux
 git ls-tree -r --name-only HEAD |
   awk '{ k = tolower($0); n[k]++; p[k] = p[k] "!/" $0 "\n" }
        END { print "/*"; for (k in n) if (n[k] > 1) printf "%s", p[k] }' |
