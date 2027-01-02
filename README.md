@@ -1,6 +1,6 @@
-# Linux for the Creality K1
+# Linux for Creality's K1 series
 
-The kernel of [Datel OS](https://github.com/datel-os/datel-os) for Creality's K1 printers, whose mainboard carries an Ingenic X2000: two XBurst2 MIPS32 cores and 256 MB of RAM. It is kernel.org's stable **Linux 7.3.11** plus what the board needs, written against upstream's frameworks. None of the vendor's drivers are left.
+The kernel of [Datel OS](https://github.com/datel-os/datel-os) for the Creality K1 and, experimental, the K1C, K1 SE, K1 Max and K1 Max SE, whose mainboard carries an Ingenic X2000: two XBurst2 MIPS32 cores and 256 MB of RAM. It is kernel.org's stable **Linux 7.3.11** plus what the board needs, written against upstream's frameworks. None of the vendor's drivers are left.
 
 The kernel's own introduction is in [README](README).
 
